@@ -94,8 +94,9 @@ public:
         }
         if constexpr (Direct) {
             return direct(t);
+        } else {
+            return conventional(t);
         }
-        return conventional(t);
     }
 
 private:

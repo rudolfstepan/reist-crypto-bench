@@ -106,7 +106,8 @@ jobs:
 
   windows-clang:
     name: Windows Clang
-    runs-on: windows-latest
+    # The VS 2026 STL requires a newer Clang than the default LLVM on windows-latest.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - name: Locate toolchain

@@ -7,6 +7,10 @@ benchmark. A separate `bench_centered_lkk` target compares direct signed
 centering, post-centering and range dispatch for independent int32 inputs.
 See [methods, bounds and reproduction commands](docs/REIST_LKK_DE.md).
 
+Windows CI runs Clang on the Visual Studio 2022 image and MSVC on the latest
+image. When building with the Visual Studio 2026 14.52 standard library,
+use Clang 22 or newer. Both jobs treat compiler warnings as errors.
+
 ## November 2026 paper evaluation
 
 The new primary additive evaluation compares optimized `%`, bounded

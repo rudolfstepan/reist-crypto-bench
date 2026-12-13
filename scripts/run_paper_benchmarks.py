@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build, run and archive the balanced three-baseline paper experiment.
+"""Build, run and archive the balanced additive paper experiment.
 
 Only the Python standard library is required. Archives remain readable after
 the build directory is removed. No timing ratio is an acceptance threshold.
@@ -46,25 +46,45 @@ def quantile(values: list[float], fraction: float) -> float:
     return ordered[lo] + (ordered[hi] - ordered[lo]) * (position - lo)
 
 
+def methods_for(case: dict) -> tuple[str, ...]:
+    if "profile" not in case:
+        return METHODS
+    if case["profile"] != "lkk":
+        raise ValueError("unknown experiment profile")
+    if case["boundary"] == "kernel":
+        return METHODS + ("lkk",)
+    return METHODS + ("lkk", "hybrid", "lkk_bounded")
+
+
 def validate(path: Path, case: dict, trials: int) -> list[dict]:
+    methods = methods_for(case)
+    count = len(methods)
+    lkk = count != 3
+    if trials <= 0 or trials % (12 if lkk else 6):
+        raise ValueError("unbalanced trial count")
+    offsets = {4: (0, 1, 3, 2), 6: (0, 1, 5, 2, 4, 3)}
     with path.open(newline="", encoding="utf-8") as handle:
         rows = list(csv.DictReader(handle))
-    if len(rows) != trials * 3:
+    if len(rows) != trials * count:
         raise ValueError("incomplete trial matrix")
     counts = None
     updates = case["elements"] * case["repetitions"]
     for index, row in enumerate(rows):
-        trial, position = divmod(index, 3)
+        trial, position = divmod(index, count)
+        expected = (
+            methods[(trial + offsets[count][position]) % count]
+            if lkk else ORDERS[trial % 6][position]
+        )
         if (
-            row["schema"] != "1"
+            row["schema"] != ("2" if lkk else "1")
             or row["validation"] != "passed"
             or int(row["trial"]) != trial
             or int(row["position"]) != position
-            or row["method"] != ORDERS[trial % 6][position]
+            or row["method"] != expected
         ):
             raise ValueError("invalid validation status or trial order")
         for key, value in case.items():
-            if row[key] != str(value):
+            if key != "profile" and row[key] != str(value):
                 raise ValueError(f"case mismatch: {key}")
         seconds = float(row["seconds"])
         if not math.isfinite(seconds) or seconds < 0:
@@ -83,19 +103,35 @@ def validate(path: Path, case: dict, trials: int) -> list[dict]:
 def summarize(rows: list[dict], case: dict, case_id: str) -> dict:
     result = {"case": case_id, **case}
     times = {}
-    for method in METHODS:
+    for method in methods_for(case):
         values = [float(row["seconds"]) for row in rows if row["method"] == method]
         times[method] = values
         for suffix, fraction in (("q1", 0.25), ("median", 0.5), ("q3", 0.75)):
             result[f"{method}_{suffix}"] = quantile(values, fraction)
-    for numerator in ("percent", "bounded"):
-        ratios = [a / b for a, b in zip(times[numerator], times["centered"]) if b > 0]
+    pairs = [("percent", "centered"), ("bounded", "centered")]
+    if "lkk" in times:
+        pairs.extend([("lkk", "centered"), ("lkk", "bounded"), ("percent", "lkk")])
+        for method in ("hybrid", "lkk_bounded"):
+            for suffix in ("q1", "median", "q3"):
+                result.setdefault(f"{method}_{suffix}", None)
+        pairs.extend([
+            ("centered", "hybrid"),
+            ("lkk", "hybrid"),
+            ("lkk_bounded", "hybrid"),
+            ("bounded", "lkk_bounded"),
+        ])
+    for numerator, denominator in pairs:
+        ratios = []
+        if denominator in times:
+            ratios = [
+                a / b for a, b in zip(times[numerator], times[denominator]) if b > 0
+            ]
         for suffix, fraction in (("q1", 0.25), ("median", 0.5), ("q3", 0.75)):
             # Never substitute a clock tick for a zero duration or drop only
             # unfavorable trials: the entire ratio is unavailable in that case.
-            result[f"{numerator}_over_centered_{suffix}"] = (
+            result[f"{numerator}_over_{denominator}_{suffix}"] = (
                 quantile(ratios, fraction)
-                if len(ratios) == len(times[numerator])
+                if numerator in times and len(ratios) == len(times[numerator])
                 else None
             )
     for key in ("upper", "lower", "bounded"):
@@ -104,7 +140,7 @@ def summarize(rows: list[dict], case: dict, case_id: str) -> dict:
     return result
 
 
-def matrix(quick: bool, target: int) -> list[dict]:
+def matrix(quick: bool, target: int, lkk: bool = False) -> list[dict]:
     shapes = (
         ("serial", 4096),
         ("array", 17),
@@ -114,6 +150,8 @@ def matrix(quick: bool, target: int) -> list[dict]:
     )
     moduli = MODULI if not quick else (1, 257, 2147483647)
     patterns = PATTERNS if not quick else ("boundary",)
+    if lkk:
+        patterns += ("wide",)
     cases = []
     for modulus, pattern, binding in itertools.product(
         moduli, patterns, ("constant", "runtime")
@@ -144,13 +182,17 @@ def matrix(quick: bool, target: int) -> list[dict]:
                     binding=binding,
                 )
             )
+    if lkk:
+        for case in cases:
+            case["profile"] = "lkk"
     random.Random(20261114).shuffle(cases)
     return cases
 
 
 def report(results: list[dict], output: Path, manifest: dict) -> None:
+    lkk = manifest.get("profile") == "lkk"
     lines = [
-        "# REIST paper benchmark v2",
+        "# REIST and LKK" if lkk else "# REIST paper benchmark v2",
         "",
         f"UTC: {manifest['started_utc']}. Host: {manifest['host']['platform']}.",
         "",
@@ -165,7 +207,7 @@ def report(results: list[dict], output: Path, manifest: dict) -> None:
         "normalization of signed inputs, allocations and conversion to non-negative output;",
         "input generation, validation and final deallocation are outside both boundaries.",
         "",
-        "All three kernels are portable C++ with the same ISA flags; vectorization is compiler-controlled.",
+        "All kernels are portable C++ with the same ISA flags; vectorization is compiler-controlled.",
         "Serial workloads are dependent; array lanes are independent; polynomial output is overwritten each pass.",
         "",
         "Build commands, source snapshots, compiler identity, binary hash and every artifact hash are in MANIFEST.json.",
@@ -174,11 +216,17 @@ def report(results: list[dict], output: Path, manifest: dict) -> None:
         "| Case | B | Shape / N / R | Pattern | Boundary / binding | % / centered Q1–median–Q3 | bounded / centered Q1–median–Q3 |",
         "|---|---:|---|---|---|---|---|",
     ]
+    if lkk:
+        lines[6] = "Paired time ratios above one favor the denominator. Dashes denote kernel-only cases."
+        lines[-2] += " LKK / centered | centered / hybrid | LKK / hybrid | LKK-bounded / hybrid |"
+        lines[-1] += "---|---|---|---|"
     for row in results:
 
-        def interval(prefix: str) -> str:
+        def interval(prefix: str, denominator: str = "centered") -> str:
+            if denominator == "hybrid" and row["boundary"] == "kernel":
+                return "—"
             values = [
-                row[f"{prefix}_over_centered_{part}"] for part in ("q1", "median", "q3")
+                row[f"{prefix}_over_{denominator}_{part}"] for part in ("q1", "median", "q3")
             ]
             return (
                 " / ".join(f"{value:.3f}" for value in values)
@@ -192,6 +240,11 @@ def report(results: list[dict], output: Path, manifest: dict) -> None:
             f"{row['workload']} / {row['elements']} / {row['repetitions']} | {row['pattern']} | "
             f"{row['boundary']} / {row['binding']} | {interval('percent')} | {interval('bounded')} |"
         )
+        if lkk:
+            lines[-1] += (
+                f" {interval('lkk')} | {interval('centered', 'hybrid')} |"
+                f" {interval('lkk', 'hybrid')} | {interval('lkk_bounded', 'hybrid')} |"
+            )
     lines += [
         "",
         "* A trial was shorter than 100 microseconds: interpret small differences cautiously.",
@@ -206,15 +259,19 @@ def main() -> int:
     parser.add_argument("--result-dir", type=Path, required=True)
     parser.add_argument("--trials", type=int, default=12)
     parser.add_argument("--target-updates", type=int, default=8_388_608)
+    parser.add_argument("--wide-only", action="store_true", help="limit --lkk to signed full-width input")
+    parser.add_argument("--lkk", action="store_true", help="compare LKK and hybrid paths")
     parser.add_argument("--quick", action="store_true")
     parser.add_argument(
-        "--native", action="store_true", help="enable -march=native for all three paths"
+        "--native", action="store_true", help="enable -march=native for all paths"
     )
     parser.add_argument("--affinity-cpu", type=int)
     args = parser.parse_args()
+    if args.wide_only and not args.lkk:
+        parser.error("--wide-only requires --lkk")
     if (
         args.trials < 6
-        or args.trials % 6
+        or args.trials % (12 if args.lkk else 6)
         or args.trials > 1200
         or args.target_updates <= 0
     ):
@@ -241,6 +298,9 @@ def main() -> int:
         cases=[],
         sources={},
     )
+    if args.lkk:
+        manifest["profile"] = "lkk"
+        manifest["wide_only"] = args.wide_only
     try:
         if args.affinity_cpu is not None:
             if hasattr(os, "sched_setaffinity"):
@@ -330,7 +390,9 @@ def main() -> int:
         manifest["compiler_version"] = subprocess.check_output(
             [compiler, "--version"], text=True
         )
-        cases = matrix(args.quick, 1024 if args.quick else args.target_updates)
+        cases = matrix(args.quick, 1024 if args.quick else args.target_updates, args.lkk)
+        if args.wide_only:
+            cases = [case for case in cases if case["pattern"] == "wide"]
         manifest["planned_cases"] = cases
         results = []
         for index, case in enumerate(cases):

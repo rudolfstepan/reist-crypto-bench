@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
-from run_paper_benchmarks import MODULI, PATTERNS, validate
+from run_paper_benchmarks import MODULI, PATTERNS, matrix, summarize, validate
 
 
 def main():
@@ -65,7 +65,25 @@ def main():
                 pass
             else:
                 raise AssertionError(f"corruption accepted: {field}")
+        assert len(matrix(False, 1024, True)) == 756
+        for experiment in matrix(True, 1024, True):
+            command = [binary, "--trials", "12"]
+            for key, value in experiment.items():
+                command += ["--" + key, str(value)]
+            subprocess.run(command, cwd=directory, check=True, capture_output=True)
+            rows = validate(path, experiment, 12)
+            stats = summarize(rows, experiment, "test")
+            n = 4 if experiment["boundary"] == "kernel" else 6
+            assert len(rows) == 12 * n
+            assert (stats["hybrid_median"] is None) == (n == 4)
+            assert stats["lkk_median"] >= 0
+            for method in {row["method"] for row in rows}:
+                positions = [int(row["position"]) for row in rows if row["method"] == method]
+                assert sorted(positions) == sorted(list(range(n)) * (12 // n))
         for arguments in (
+            ("--profile", "unknown"),
+            ("--profile", "lkk", "--trials", "6"),
+            ("--pattern", "wide"),
             ("--modulus", "0"),
             ("--trials", "7"),
             ("--modulus", "2147483648"),
@@ -77,7 +95,7 @@ def main():
                 [binary, *arguments], cwd=directory, capture_output=True
             )
             assert result.returncode != 0, arguments
-    print("420 kernel configurations, corruption checks and invalid CLI cases passed.")
+    print("420 baseline and 48 LKK configurations, corruption checks and invalid CLI cases passed.")
 
 
 if __name__ == "__main__":

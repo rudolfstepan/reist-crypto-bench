@@ -23,13 +23,23 @@ using Clock = std::chrono::steady_clock;
 volatile std::uint64_t sink = 0;
 constexpr std::array<std::array<int, 3>, 6> orders{
     {{0, 1, 2}, {0, 2, 1}, {1, 0, 2}, {1, 2, 0}, {2, 0, 1}, {2, 1, 0}}};
-constexpr std::array<const char *, 3> names{"percent", "bounded", "centered"};
+constexpr std::array<const char *, 6> names{
+    "percent", "bounded", "centered", "lkk", "hybrid", "lkk_bounded"};
+
+// Williams design: each method occupies every position once and follows
+// every other method once per cycle of four or six trials.
+std::size_t balanced_index(std::size_t trial, std::size_t position,
+                           std::size_t count) {
+    const auto offset = position % 2 == 0 ? count - position / 2 : (position + 1) / 2;
+    return (trial + offset) % count;
+}
 
 struct Config {
     std::uint32_t modulus = 257;
     std::size_t elements = 4096;
     std::size_t repetitions = 256;
     std::size_t trials = 12;
+    bool lkk = false;
     std::string pattern = "uniform";
     std::string shape = "array";
     std::string boundary = "kernel";
@@ -67,6 +77,8 @@ Config parse(int argc, char **argv) {
             config.repetitions = static_cast<std::size_t>(number(value));
         } else if (key == "--trials") {
             config.trials = static_cast<std::size_t>(number(value));
+        } else if (key == "--profile" && value == "lkk") {
+            config.lkk = true;
         } else if (key == "--pattern") {
             config.pattern = value;
         } else if (key == "--workload") {
@@ -78,6 +90,9 @@ Config parse(int argc, char **argv) {
         } else {
             throw std::invalid_argument("unknown option: " + key);
         }
+    }
+    if (config.lkk && config.trials % 12 != 0) {
+        throw std::invalid_argument("LKK profile requires complete 12-trial blocks");
     }
     if (config.trials < 6 || config.trials % 6 != 0 || config.trials > 1200 ||
         config.elements > 16'777'216 || config.repetitions > 1'000'000'000) {
@@ -131,6 +146,8 @@ Input make_input(const Config &config) {
             const std::array<std::int64_t, 4> edges{
                 -half, static_cast<std::int64_t>(config.modulus) - half - 1, -1, 1};
             input.steps[i] = edges[i % edges.size()];
+        } else if (config.lkk && config.pattern == "wide") {
+            input.steps[i] = static_cast<std::int64_t>(random >> 32) + INT32_MIN;
         } else if (config.pattern == "uniform") {
             // Reproducible across standard libraries; small modulo bias is documented.
             input.steps[i] = static_cast<std::int64_t>(random % config.modulus) - half;
@@ -177,13 +194,25 @@ Oracle oracle(const Config &config, const Input &input) {
     return result;
 }
 
-template <method Method>
+template <method Method, std::uint32_t FixedModulus>
 std::vector<word<Method>> prepare(const std::vector<std::int64_t> &raw,
-                                  std::uint32_t modulus) {
+                                  std::uint32_t runtime_modulus,
+                                  std::uint64_t multiplier) {
+    const auto modulus = FixedModulus == 0 ? runtime_modulus : FixedModulus;
     std::vector<word<Method>> values(raw.size());
     for (std::size_t i = 0; i < raw.size(); ++i) {
-        const auto value = residue(raw[i], modulus);
-        if constexpr (Method == method::centered) {
+        // All generators produce signed 32-bit inputs, including the wide pattern.
+        const auto input = static_cast<std::int32_t>(raw[i]);
+        std::uint32_t value;
+        if constexpr (Method == method::hybrid || Method == method::lkk_bounded ||
+                      Method == method::lkk) {
+            value = normalize_lkk(input, modulus, multiplier);
+        } else {
+            const auto r = input % static_cast<std::int32_t>(modulus);
+            value = static_cast<std::uint32_t>(
+                r < 0 ? r + static_cast<std::int32_t>(modulus) : r);
+        }
+        if constexpr (std::is_signed_v<word<Method>>) {
             values[i] = center(value, modulus);
         } else {
             values[i] = value;
@@ -197,9 +226,39 @@ double measure(const Config &config, const Input &input, const Oracle &expected)
     std::vector<word<Method>> state;
     std::vector<word<Method>> steps;
     std::vector<std::uint32_t> output;
+    std::uint64_t multiplier = 0;
+    const auto prepare_input = [&](const auto &raw) {
+        if constexpr (Method == method::percent || Method == method::bounded ||
+                      Method == method::centered) {
+            // Preserve the v2 int64 normalization and runtime binding.
+            if (!config.lkk) {
+                std::vector<word<Method>> values(raw.size());
+                for (std::size_t i = 0; i < raw.size(); ++i) {
+                    const auto value = residue(raw[i], config.modulus);
+                    if constexpr (Method == method::centered) {
+                        values[i] = center(value, config.modulus);
+                    } else {
+                        values[i] = value;
+                    }
+                }
+                return values;
+            }
+        }
+        return prepare<Method, FixedModulus>(raw, config.modulus, multiplier);
+    };
     const auto setup = [&] {
-        state = prepare<Method>(input.initial, config.modulus);
-        steps = prepare<Method>(input.steps, config.modulus);
+        if constexpr (Method == method::hybrid || Method == method::lkk_bounded ||
+                      Method == method::lkk) {
+            if constexpr (FixedModulus == 0) {
+                // Materialize the runtime reciprocal inside the setup boundary.
+                const volatile auto computed = reciprocal(config.modulus);
+                multiplier = computed;
+            } else {
+                multiplier = reciprocal(FixedModulus);
+            }
+        }
+        state = prepare_input(input.initial);
+        steps = prepare_input(input.steps);
         output.resize(state.size());
     };
     if (config.boundary == "kernel") {
@@ -210,11 +269,13 @@ double measure(const Config &config, const Input &input, const Oracle &expected)
     if (config.boundary == "end_to_end") {
         setup();
     }
-    kernel<Method, FixedModulus, Workload>(state.data(), steps.data(), config.elements,
-                                           config.repetitions, config.modulus);
+    constexpr auto core = Method == method::hybrid ? method::centered
+                        : Method == method::lkk_bounded ? method::bounded : Method;
+    kernel<core, FixedModulus, Workload>(state.data(), steps.data(), config.elements,
+                                        config.repetitions, config.modulus, multiplier);
     const auto convert = [&] {
         for (std::size_t i = 0; i < state.size(); ++i) {
-            if constexpr (Method == method::centered) {
+            if constexpr (std::is_signed_v<word<Method>>) {
                 output[i] = static_cast<std::uint32_t>(
                     state[i] < 0 ? static_cast<std::int64_t>(state[i]) + config.modulus
                                  : state[i]);
@@ -236,7 +297,7 @@ double measure(const Config &config, const Input &input, const Oracle &expected)
     }
     std::uint64_t checksum = 0;
     for (const auto value : state) {
-        if constexpr (Method == method::centered) {
+        if constexpr (std::is_signed_v<word<Method>>) {
             const auto lo = -static_cast<std::int64_t>(config.modulus / 2);
             if (value < lo || value >= static_cast<std::int64_t>(config.modulus) + lo) {
                 throw std::runtime_error("noncanonical centered output");
@@ -253,13 +314,17 @@ void run(const Config &config) {
     const Input input = make_input(config);
     const Oracle expected = oracle(config, input);
     using Measurement = double (*)(const Config &, const Input &, const Oracle &);
-    const std::array<Measurement, 3> measurements{
+    const std::size_t count = !config.lkk ? 3 : (config.boundary == "kernel" ? 4 : 6);
+    const std::array<Measurement, 6> measurements{
         measure<method::percent, FixedModulus, Workload>,
         measure<method::bounded, FixedModulus, Workload>,
-        measure<method::centered, FixedModulus, Workload>};
+        measure<method::centered, FixedModulus, Workload>,
+        measure<method::lkk, FixedModulus, Workload>,
+        measure<method::hybrid, FixedModulus, Workload>,
+        measure<method::lkk_bounded, FixedModulus, Workload>};
     // Each path receives an identical, full-workload warm-up and fresh state.
-    for (const auto measurement : measurements) {
-        measurement(config, input, expected);
+    for (std::size_t i = 0; i < count; ++i) {
+        measurements[i](config, input, expected);
     }
     std::ofstream csv("paper_trials.csv");
     csv.exceptions(std::ios::badbit | std::ios::failbit);
@@ -268,13 +333,15 @@ void run(const Config &config) {
     csv << std::setprecision(17);
     for (std::size_t trial = 0; trial < config.trials; ++trial) {
         const auto &order = orders[trial % orders.size()];
-        for (std::size_t position = 0; position < order.size(); ++position) {
-            const auto index = static_cast<std::size_t>(order[position]);
+        for (std::size_t position = 0; position < count; ++position) {
+            const auto index = config.lkk ? balanced_index(trial, position, count)
+                                          : static_cast<std::size_t>(order[position]);
             const double seconds = measurements[index](config, input, expected);
             if (seconds < 0) {
                 throw std::runtime_error("monotonic timer moved backwards");
             }
-            csv << "1," << config.modulus << ',' << config.elements << ','
+            csv << (config.lkk ? "2," : "1,") << config.modulus << ','
+                << config.elements << ','
                 << config.repetitions << ',' << config.pattern << ',' << config.shape
                 << ',' << config.boundary << ',' << config.binding << ',' << trial
                 << ',' << position << ',' << names[index] << ',' << seconds << ','

@@ -20,6 +20,7 @@ void check(std::uint32_t a, std::uint32_t b, std::uint32_t modulus) {
         centered(a, modulus), centered(b, modulus), modulus);
     if (add<method::percent, FixedModulus>(a, b, modulus) != expected ||
         add<method::bounded, FixedModulus>(a, b, modulus) != expected ||
+        add<method::lkk, FixedModulus>(a, b, modulus, reciprocal(modulus)) != expected ||
         result != centered(static_cast<std::uint32_t>(expected), modulus)) {
         throw std::runtime_error("paper addition mismatch");
     }
@@ -45,6 +46,27 @@ int main() {
                     if (modulus == 2147483647U) {
                         check<2147483647U>(a, b, modulus);
                     }
+                }
+            }
+        }
+        std::uint32_t random = 1234567U;
+        for (const auto modulus : {1U, 2U, 3U, 6U, 256U, 257U, 12289U, 1000003U,
+                                   1000000007U, 2147483647U}) {
+            const auto multiplier = reciprocal(modulus);
+            for (const auto value : {INT32_MIN, -1, 0, 1, INT32_MAX}) {
+                auto r = static_cast<std::int64_t>(value) % modulus;
+                if (r < 0) {
+                    r += modulus;
+                }
+                if (normalize_lkk(value, modulus, multiplier) != r) {
+                    throw std::runtime_error("LKK signed normalization mismatch");
+                }
+            }
+            for (unsigned i = 0; i < 100000; ++i) {
+                random = random * 1664525U + 1013904223U;
+                const auto n = i == 0 ? UINT32_MAX : random;
+                if (direct_remainder(n, modulus, multiplier) != n % modulus) {
+                    throw std::runtime_error("LKK full-width remainder mismatch");
                 }
             }
         }

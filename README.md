@@ -1,5 +1,12 @@
 # REIST Division benchmark suite
 
+## December 2026 LKK experiments
+
+The optional `--lkk` profile adds reciprocal-based reduction to the additive
+benchmark. A separate `bench_centered_lkk` target compares direct signed
+centering, post-centering and range dispatch for independent int32 inputs.
+See [methods, bounds and reproduction commands](docs/REIST_LKK_DE.md).
+
 ## November 2026 paper evaluation
 
 The new primary additive evaluation compares optimized `%`, bounded
